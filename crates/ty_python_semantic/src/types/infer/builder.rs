@@ -48,7 +48,7 @@ use crate::place_load::{
 };
 use crate::reachability::{
     PatternSubjectExpansion, ReachabilityEvaluationCache, evaluate_reachability_with_cache,
-    is_end_of_scope_reachable, type_narrowed_after_pattern,
+    is_end_of_scope_reachable, type_narrowed_after_pattern, type_narrowed_by_previous_handlers,
 };
 use crate::types::abstract_methods::{AbstractMethods, decorator_preserves_concreteness};
 use crate::types::add_inferred_python_version_hint_to_diagnostic;
@@ -157,8 +157,9 @@ use ty_python_core::ast_ids::PlaceUse;
 use ty_python_core::definition::{
     AnnotatedAssignmentDefinitionKind, AssignmentDefinitionKind, BindingsOwner,
     ComprehensionDefinitionKind, Definition, DefinitionKind, DefinitionNodeKey, DefinitionState,
-    ForStmtDefinitionKind, LambdaParameterDefinitionNodeKind, LoopHeaderDefinitionKind,
-    NestedBindingExecution, NestedBindingsDefinitionKind, TargetKind, WithItemDefinitionKind,
+    ExceptHandlerDefinitionKind, ForStmtDefinitionKind, LambdaParameterDefinitionNodeKind,
+    LoopHeaderDefinitionKind, NestedBindingExecution, NestedBindingsDefinitionKind, TargetKind,
+    WithItemDefinitionKind,
 };
 use ty_python_core::expression::{Expression, ExpressionContext, ExpressionKind};
 use ty_python_core::narrowing_constraints::ConstraintKey;
@@ -1605,7 +1606,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 );
             }
             DefinitionKind::ExceptHandler(handler) => {
-                self.infer_except_handler_definition(handler.node(self.module()), definition);
+                self.infer_except_handler_definition(handler, definition);
             }
             DefinitionKind::TypeParam(node) => {
                 self.infer_type_parameter_definition(node.node(self.module()), definition);
@@ -2514,7 +2515,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         for handler in handlers {
             let ast::ExceptHandler {
-                is_star,
+                is_star: _,
                 type_: handled_exceptions,
                 name: symbol_name,
                 body,
@@ -2529,7 +2530,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             if symbol_name.is_some() {
                 self.infer_definition(handler);
             } else {
-                self.infer_exception(handled_exceptions.as_deref(), *is_star);
+                self.infer_exception(handled_exceptions.as_deref());
             }
 
             self.infer_body(body);
@@ -2632,19 +2633,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             })
     }
 
-    fn infer_exception(&mut self, node: Option<&ast::Expr>, is_star: bool) -> Type<'db> {
+    /// Validates the handler expression and returns the type of the exceptions it can catch.
+    fn infer_exception(&mut self, node: Option<&ast::Expr>) -> Type<'db> {
         let db = self.db();
-        // If there is no handled exception, it's invalid syntax;
-        // a diagnostic will have already been emitted
-        let node_ty = node.map_or(Type::unknown(), |ty| {
-            self.infer_expression(ty, TypeContext::default())
-        });
+        // A bare handler has no expression and ignores this result. If the parser recovered
+        // an `as` binding without an exception expression, give it type `Unknown`.
+        let node_ty = node
+            .map(|ty| self.infer_maybe_standalone_expression(ty, TypeContext::default()))
+            .unwrap_or_else(Type::unknown);
         let env = self.program_environment();
         let type_base_exception = KnownClass::BaseException.to_subclass_of(db, env);
 
-        // If it's an `except*` handler, this won't actually be the type of the bound symbol;
-        // it will actually be the type of the generic parameters to `BaseExceptionGroup` or `ExceptionGroup`.
-        let symbol_ty = if let Some(tuple_spec) = node_ty.tuple_instance_spec(db, env) {
+        if let Some(tuple_spec) = node_ty.tuple_instance_spec(db, env) {
             let mut builder = UnionBuilder::new(db, env);
             let mut invalid_elements = vec![];
 
@@ -2705,18 +2705,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 report_invalid_exception_caught(&self.context, node, node_ty);
             }
             Type::unknown()
-        };
-
-        if is_star {
-            let class =
-                if symbol_ty.is_subtype_of(db, env, KnownClass::Exception.to_instance(db, env)) {
-                    KnownClass::ExceptionGroup
-                } else {
-                    KnownClass::BaseExceptionGroup
-                };
-            class.to_specialized_instance(db, env, &[symbol_ty])
-        } else {
-            symbol_ty
         }
     }
 
@@ -2778,11 +2766,31 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     fn infer_except_handler_definition(
         &mut self,
-        handler: &'ast ast::ExceptHandler,
+        kind: &ExceptHandlerDefinitionKind<'db>,
         definition: Definition<'db>,
     ) {
-        let symbol_ty = self.infer_exception(handler.type_.as_deref(), handler.is_star);
-        self.add_binding(handler.into(), definition)
+        let handler = kind.node(self.module());
+        let mut caught = self.infer_exception(handler.type_.as_deref());
+        let db = self.db();
+        let env = self.program_environment();
+        if let Some(predicate) = kind.predicate {
+            caught = type_narrowed_by_previous_handlers(db, env, predicate, caught);
+        }
+
+        // An `except*` handler binds an `ExceptionGroup` only if all the remaining matches
+        // are instances of `Exception`.
+        let symbol_ty = if handler.is_star {
+            let class = if caught.is_subtype_of(db, env, KnownClass::Exception.to_instance(db, env))
+            {
+                KnownClass::ExceptionGroup
+            } else {
+                KnownClass::BaseExceptionGroup
+            };
+            class.to_specialized_instance(db, env, &[caught])
+        } else {
+            caught
+        };
+        self.add_binding(AnyNodeRef::from(handler), definition)
             .insert(self, symbol_ty);
     }
 
